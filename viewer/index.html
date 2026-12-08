@@ -297,7 +297,7 @@
 <div class="panel" id="infoPanel">
   <div class="panelHead"><b>TinyCompany</b><button id="panelToggle" title="パネルを畳む／開く">－</button></div>
   <div class="panelBody">
-  <div id="repoBar"><span id="repoName">デモデータ</span><button id="refreshBtn">再取得</button><span id="updatedAt" style="color:#8a938e;font-size:11px;flex:none"></span></div>
+  <div id="repoBar"><span id="repoName">デモデータ</span><button id="refreshBtn">再取得</button><span id="updatedAt" style="color:#8a938e;font-size:11px;flex:none"></span><span id="refreshWarn" style="display:none;color:#b60205;font-size:11px;flex:none">更新できていません</span></div>
   <div id="legend"></div>
   <div id="modeToggle">
     <button id="mode3d" class="on">3D</button>
@@ -2787,6 +2787,17 @@ document.getElementById('refreshBtn').addEventListener('click', refreshData);
 // ===== 自動更新（ETag で見張り、変更があったときだけ全取得して再描画する） =====
 let autoRefreshing = false;
 let lastFullRefreshAt = 0;
+// 自動更新の連続失敗を数え、3回続いたら「更新できていません」を出す（F7）。
+// 失敗を静かに握りつぶすだけだと、止まっていることに本人が気づけないため。
+let refreshFailStreak = 0;
+function noteRefreshFailure() {
+  refreshFailStreak++;
+  if (refreshFailStreak >= 3) document.getElementById('refreshWarn').style.display = '';
+}
+function noteRefreshSuccess() {
+  refreshFailStreak = 0;
+  document.getElementById('refreshWarn').style.display = 'none';
+}
 async function autoRefreshTick() {
   if (autoRefreshing || document.hidden) return;
   const cfg = window.TCGitHub && TCGitHub.getConfig();
@@ -2799,6 +2810,7 @@ async function autoRefreshTick() {
   lastFullRefreshAt = Date.now();
   try {
     const data = await TCGitHub.loadCompany(cfg);
+    noteRefreshSuccess();
     // 取得の間に編集が始まっていたら、未保存の変更を守るため今回は反映しない
     if (editMode) return;
     stampUpdated();
@@ -2822,7 +2834,7 @@ async function autoRefreshTick() {
       if (iss) showDetail(infoOf(iss), { x: 0, z: 0 });
       else closeDetail();
     }
-  } catch (e) { /* 自動更新の失敗は静かに無視する（手動の再取得で確認できる） */ }
+  } catch (e) { noteRefreshFailure(); /* 1〜2回の失敗は静かに無視する（手動の再取得でも確認できる） */ }
   finally { autoRefreshing = false; }
 }
 window.autoRefreshTick = autoRefreshTick;
