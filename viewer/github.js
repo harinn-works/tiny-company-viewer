@@ -355,7 +355,11 @@
       `/repos/${cfg.repo}/issues?state=all&per_page=100`);
     const headChanged = await probeOne(cfg, cfg.repo + '|head',
       `/repos/${cfg.repo}/commits?per_page=1`);
-    return issuesChanged || headChanged;
+    // 更新順の先頭1件も見る：作成順ページの ETag だけでは、古い Issue の変更
+    // （ラベル付け替え等）が初回ページに映らず、安全網（120秒）まで拾えないため。
+    const updatedChanged = await probeOne(cfg, cfg.repo + '|updated',
+      `/repos/${cfg.repo}/issues?state=all&sort=updated&direction=desc&per_page=1`);
+    return issuesChanged || headChanged || updatedChanged;
   }
 
   // 「非表示」ラベルの付け外し（キャラの表示・非表示の切り替え）
