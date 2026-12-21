@@ -182,28 +182,16 @@
     return null;
   }
 
-  async function loadCompany(cfg, onPreChecks) {
-    // 設定ファイルと Issue 一覧は互いに依存しないので並行に取得する。
-    // 直列に待つと往復の回数だけ初回表示と再取得が遅くなる。
-    // レイアウトは building が届き次第、Issue 一覧の取得と重ねて取る。
-    const settingsP = getRepoFile(cfg, 'board/settings.json');
-    const buildingP = getRepoFile(cfg, 'board/building.json');
-    const rawP = ghJsonAllPages(cfg, `/repos/${cfg.repo}/issues?state=all&per_page=100`);
-    const buildingF = await buildingP;
-    if (!buildingF) throw new Error('board/building.json not found');
-    const building = JSON.parse(buildingF.text);
-    const layoutsP = (async () => {
-      const layouts = {};
-      await Promise.all((building.rooms || []).map(async room => {
-        const f = await getRepoFile(cfg, `rooms/${room.id}/layout.json`);
-        if (f) layouts[room.id] = JSON.parse(f.text);
-      }));
-      return layouts;
-    })();
-    const [settingsF, raw, layouts] = await Promise.all([settingsP, rawP, layoutsP]);
-    if (!settingsF) throw new Error('board/settings.json not found');
-    const settings = JSON.parse(settingsF.text);
+  // 差分取得のための前回データ。Issue だけが変わったときは、設定ファイル類を
+  // 取り直さず、前回以降に更新された Issue だけを混ぜ込んで整形し直す。
+  // 消えた Issue やラベル名の変更など差分で拾えない変化は、定期的な全取得
+  // （呼び出し側の安全網）で取り込む。
+  let companyState = null; // { repo, raw, settings, building, layouts, sinceIso }
+  const parentCache = new Map(); // repo#番号 -> サブIssueリンクの親（差分取得用）
 
+  // raw（Issue 一覧の生データ）をビューア向けに整形する。
+  // changedSet が null なら全件対象、Set なら差分で変わった Issue の番号集合。
+  async function shapeCompany(cfg, raw, settings, building, layouts, onPreChecks, changedSet) {
     const list = raw.filter(i => !i.pull_request);
     const roomPrefix = (settings.labelPrefixes && settings.labelPrefixes.room) || 'room:';
 
@@ -236,10 +224,17 @@
     // 全件分を毎回聞くと Issue の総数に比例して読み込みが遅くなる。
     await mapPool(provisional, 6, async (p, i) => {
       if (p.iss.state !== 'open' || declaredOf(fieldsList[i]) !== null) return;
+      const key = cfg.repo + '#' + p.iss.number;
+      // 差分取得では、変わっていない Issue の親リンクは前回の結果を使い回す。
+      if (changedSet && !changedSet.has(p.iss.number) && parentCache.has(key)) {
+        p.parent = parentCache.get(key);
+        return;
+      }
       const r = await gh(cfg, `/repos/${cfg.repo}/issues/${p.iss.number}/parent`);
       if (!r.ok) return;
       const j = await r.json();
       p.parent = j && j.number ? j.number : null;
+      parentCache.set(key, p.parent);
     });
 
     // ---------- 親子の解決：正は本文の「親」宣言（設計B、#46） ----------
@@ -291,6 +286,7 @@
     // 取得に失敗してもボードの更新自体は止めない（一次確認が欠けるだけ）。
     const preCheckPromise = mapPool(provisional, 6, async p => {
       if (p.status !== 'waiting_review') return null;
+      if (changedSet && !changedSet.has(p.iss.number)) return null;
       // 一次確認は「一次確認を含む最新のコメント」が対象（parsePreCheck）。コメントが
       // 100件を超える Issue では最新の一次確認が先頭ページに無いため、Issue 本体と
       // 同様に全ページ取得する（#56）。
@@ -350,6 +346,53 @@
     };
   }
 
+  async function loadCompany(cfg, onPreChecks, opts) {
+    const fetchStart = new Date(Date.now() - 5000); // 時計のずれ対策に少し遡る
+    // 差分取得：前回データがあり、Issue の変化だけが疑われるとき。
+    // 失敗したら全取得に倒す（更新が止まるより重い方がまし）。
+    if (opts && opts.diff && companyState && companyState.repo === cfg.repo) {
+      try {
+        const changed = await ghJsonAllPages(cfg,
+          `/repos/${cfg.repo}/issues?state=all&since=${encodeURIComponent(companyState.sinceIso)}&per_page=100`);
+        const byNum = new Map(companyState.raw.map(i => [i.number, i]));
+        const changedSet = new Set();
+        for (const iss of changed) {
+          if (iss.pull_request) continue;
+          byNum.set(iss.number, iss);
+          changedSet.add(iss.number);
+        }
+        const raw = [...byNum.values()];
+        const data = await shapeCompany(cfg, raw, companyState.settings,
+          companyState.building, companyState.layouts, onPreChecks, changedSet);
+        companyState = { ...companyState, raw, sinceIso: fetchStart.toISOString() };
+        return data;
+      } catch (e) { /* 全取得へフォールバック */ }
+    }
+    // 全取得：設定ファイルと Issue 一覧は互いに依存しないので並行に取得する。
+    // 直列に待つと往復の回数だけ初回表示と再取得が遅くなる。
+    // レイアウトは building が届き次第、Issue 一覧の取得と重ねて取る。
+    const settingsP = getRepoFile(cfg, 'board/settings.json');
+    const buildingP = getRepoFile(cfg, 'board/building.json');
+    const rawP = ghJsonAllPages(cfg, `/repos/${cfg.repo}/issues?state=all&per_page=100`);
+    const buildingF = await buildingP;
+    if (!buildingF) throw new Error('board/building.json not found');
+    const building = JSON.parse(buildingF.text);
+    const layoutsP = (async () => {
+      const layouts = {};
+      await Promise.all((building.rooms || []).map(async room => {
+        const f = await getRepoFile(cfg, `rooms/${room.id}/layout.json`);
+        if (f) layouts[room.id] = JSON.parse(f.text);
+      }));
+      return layouts;
+    })();
+    const [settingsF, raw, layouts] = await Promise.all([settingsP, rawP, layoutsP]);
+    if (!settingsF) throw new Error('board/settings.json not found');
+    const settings = JSON.parse(settingsF.text);
+    const data = await shapeCompany(cfg, raw, settings, building, layouts, onPreChecks, null);
+    companyState = { repo: cfg.repo, raw, settings, building, layouts, sinceIso: fetchStart.toISOString() };
+    return data;
+  }
+
   // ---------- 変更の見張り（ETag の条件付きリクエスト） ----------
   // 「変更なし（304）」の応答は GitHub の回数制限に数えられないため、
   // 数秒ごとに軽く確認して、変わったときだけ loadCompany を呼ぶための仕組み。
@@ -379,7 +422,7 @@
     // （ラベル付け替え等）が初回ページに映らず、安全網（120秒）まで拾えないため。
     const updatedChanged = await probeOne(cfg, cfg.repo + '|updated',
       `/repos/${cfg.repo}/issues?state=all&sort=updated&direction=desc&per_page=1`);
-    return issuesChanged || headChanged || updatedChanged;
+    return { issues: issuesChanged || updatedChanged, commit: headChanged };
   }
 
   // 「非表示」ラベルの付け外し（キャラの表示・非表示の切り替え）
