@@ -2744,15 +2744,37 @@ function convertSettings(raw) {
   return s;
 }
 let lastDataJson = null;
+// 一次確認は描画の後から届く（詳細パネル用）。届いたら ISSUES に差し込み、
+// 詳細パネルが開いていれば中身も最新に差し替える。
+function applyPreChecks(map) {
+  let touched = false;
+  for (const iss of ISSUES) {
+    if (map.has(iss.number)) { iss.preCheck = map.get(iss.number); touched = true; }
+  }
+  if (touched && detail.classList.contains('open') && detailInfo) {
+    const iss = ISSUES.find(i => i.number === detailInfo.number);
+    if (iss) showDetail(infoOf(iss), { x: 0, z: 0 });
+  }
+}
+// 新しい Issue 一覧へ差し替えるとき、一次確認は届くまでの間だけ前回の値を引き継ぐ
+// （詳細パネルが一瞬空になるのを防ぐ）。
+function mergeIssues(data) {
+  const prevPre = new Map(ISSUES.filter(i => i.preCheck).map(i => [i.number, i.preCheck]));
+  return (data.issues || []).map(i => ({
+    ...i,
+    bucho: i.seat === 'bucho',
+    preCheck: i.preCheck || prevPre.get(i.number) || null,
+  }));
+}
 async function loadCompany() {
   const cfg = window.TCGitHub && TCGitHub.getConfig();
   if (!cfg) throw new Error('not connected');
-  const data = await TCGitHub.loadCompany(cfg);
+  const data = await TCGitHub.loadCompany(cfg, applyPreChecks);
   lastDataJson = JSON.stringify(data);
   SETTINGS = convertSettings(data.settings || {});
   BUILDING = data.building || BUILDING;
   LAYOUTS = data.layouts || {};
-  ISSUES = (data.issues || []).map(i => ({ ...i, bucho: i.seat === 'bucho' }));
+  ISSUES = mergeIssues(data);
   REPO_NAME = data.repo || null;
 }
 function stampUpdated() {
@@ -2809,7 +2831,7 @@ async function autoRefreshTick() {
   autoRefreshing = true;
   lastFullRefreshAt = Date.now();
   try {
-    const data = await TCGitHub.loadCompany(cfg);
+    const data = await TCGitHub.loadCompany(cfg, applyPreChecks);
     noteRefreshSuccess();
     // 取得の間に編集が始まっていたら、未保存の変更を守るため今回は反映しない
     if (editMode) return;
@@ -2820,7 +2842,7 @@ async function autoRefreshTick() {
     SETTINGS = convertSettings(data.settings || {});
     BUILDING = data.building || BUILDING;
     LAYOUTS = data.layouts || {};
-    ISSUES = (data.issues || []).map(i => ({ ...i, bucho: i.seat === 'bucho' }));
+    ISSUES = mergeIssues(data);
     REPO_NAME = data.repo || null;
     document.getElementById('repoName').textContent = REPO_NAME || 'デモデータ';
     hideErrorBanner();
@@ -2838,10 +2860,10 @@ async function autoRefreshTick() {
   finally { autoRefreshing = false; }
 }
 window.autoRefreshTick = autoRefreshTick;
-// 5秒ごとに「変わったか」だけを ETag で確認する（変更なしの応答は回数制限に数えられない）。
+// 2秒ごとに「変わったか」だけを ETag で確認する（変更なしの応答は回数制限に数えられない）。
 // 見張りはタブが裏でも止めない（裏ではブラウザのタイマー間引きで間隔が伸びる）。
 // 重い全取得は「見えているとき」だけ行い、裏で検知した変更はタブに戻った時点で取り込む。
-// 変更を見つけたら間引きせず即反映する（全取得どうしの間隔は最低3秒だけあける）。120秒ごとの全取得は、見張りで拾えない変化のための安全網。
+// 変更を見つけたら間引きせず即反映する（全取得どうしの間隔は最低1秒だけあける）。120秒ごとの全取得は、見張りで拾えない変化のための安全網。
 let probePending = false;
 let probing = false;
 async function probeTick() {
@@ -2856,13 +2878,13 @@ async function probeTick() {
     if (await TCGitHub.probeChanges(cfg)) probePending = true;
   } catch (e) { /* 見張りの失敗は静かに無視する（安全網の全取得に任せる） */ }
   finally { probing = false; }
-  if (probePending && !document.hidden && Date.now() - lastFullRefreshAt >= 3000) {
+  if (probePending && !document.hidden && Date.now() - lastFullRefreshAt >= 1000) {
     probePending = false;
     autoRefreshTick();
   }
 }
 window.probeTick = probeTick;
-setInterval(probeTick, 5000);
+setInterval(probeTick, 2000);
 setInterval(autoRefreshTick, 120000);
 // タブに戻った瞬間にも見張りを1回かける（裏にいる間のタイマー間引き対策）
 document.addEventListener('visibilitychange', () => { if (!document.hidden) probeTick(); });
