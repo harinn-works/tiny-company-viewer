@@ -183,38 +183,32 @@
   }
 
   async function loadCompany(cfg) {
-    const settingsF = await getRepoFile(cfg, 'board/settings.json');
+    // 設定ファイルと Issue 一覧は互いに依存しないので並行に取得する。
+    // 直列に待つと往復の回数だけ初回表示と再取得が遅くなる。
+    const [settingsF, buildingF, raw] = await Promise.all([
+      getRepoFile(cfg, 'board/settings.json'),
+      getRepoFile(cfg, 'board/building.json'),
+      ghJsonAllPages(cfg, `/repos/${cfg.repo}/issues?state=all&per_page=100`),
+    ]);
     if (!settingsF) throw new Error('board/settings.json not found');
     const settings = JSON.parse(settingsF.text);
-    const buildingF = await getRepoFile(cfg, 'board/building.json');
     if (!buildingF) throw new Error('board/building.json not found');
     const building = JSON.parse(buildingF.text);
 
     const layouts = {};
-    for (const room of building.rooms || []) {
+    await Promise.all((building.rooms || []).map(async room => {
       const f = await getRepoFile(cfg, `rooms/${room.id}/layout.json`);
       if (f) layouts[room.id] = JSON.parse(f.text);
-    }
+    }));
 
-    const raw = await ghJsonAllPages(cfg, `/repos/${cfg.repo}/issues?state=all&per_page=100`);
     const list = raw.filter(i => !i.pull_request);
-
-    // サブIssueリンクの親。階層の正ではなくなったが、本文の「親」宣言が無い
-    // Issue への移行の橋渡しとして使うため、取得自体は残す（設計B、#46）。
-    const parents = await mapPool(list, 6, async iss => {
-      const r = await gh(cfg, `/repos/${cfg.repo}/issues/${iss.number}/parent`);
-      if (!r.ok) return null;
-      const j = await r.json();
-      return j && j.number ? j.number : null;
-    });
-
     const roomPrefix = (settings.labelPrefixes && settings.labelPrefixes.room) || 'room:';
 
-    const provisional = list.map((iss, i) => {
+    const provisional = list.map(iss => {
       const labelNames = (iss.labels || []).map(l => (typeof l === 'string' ? l : l.name));
       return {
         iss,
-        parent: parents[i],
+        parent: null,
         seat: keyByLabel(settings.seats, labelNames),
         status: keyByLabel(settings.statuses, labelNames),
         room: (() => {
@@ -224,6 +218,26 @@
         hidden: labelNames.includes('非表示'),
       };
     });
+    const fieldsList = provisional.map(p => parseBody(p.iss.body || ''));
+    const declaredOf = f => {
+      const t = f['親'];
+      if (!t) return null;
+      const m = String(t).match(/#(\d+)/);
+      return m ? Number(m[1]) : null;
+    };
+
+    // サブIssueリンクの親。階層の正ではなくなったが、本文の「親」宣言が無い
+    // Issue への移行の橋渡しとして使うため、取得自体は残す（設計B、#46）。
+    // ただし聞くのは「開いていて、親宣言が無い」Issue だけに絞る。宣言がある
+    // Issue ではリンクは使われず、閉じた Issue は非表示でボードに出ないため、
+    // 全件分を毎回聞くと Issue の総数に比例して読み込みが遅くなる。
+    await mapPool(provisional, 6, async (p, i) => {
+      if (p.iss.state !== 'open' || declaredOf(fieldsList[i]) !== null) return;
+      const r = await gh(cfg, `/repos/${cfg.repo}/issues/${p.iss.number}/parent`);
+      if (!r.ok) return;
+      const j = await r.json();
+      p.parent = j && j.number ? j.number : null;
+    });
 
     // ---------- 親子の解決：正は本文の「親」宣言（設計B、#46） ----------
     // 宣言（「## 親」の節／「親：#N」の行）にある最初の #番号が親になる。
@@ -232,13 +246,6 @@
     // として扱い、理由を parentNote に残す（表示は詳細パネルの親の行だけ）。
     // 宣言が無い Issue に限り、橋渡しとしてサブIssueリンクの親を使い、
     // その場合は「リンクのみ（宣言なし）」の注記を残す。
-    const fieldsList = provisional.map(p => parseBody(p.iss.body || ''));
-    const declaredOf = f => {
-      const t = f['親'];
-      if (!t) return null;
-      const m = String(t).match(/#(\d+)/);
-      return m ? Number(m[1]) : null;
-    };
     const idxByNum = new Map(provisional.map((p, i) => [p.iss.number, i]));
     const resolvedParent = new Array(provisional.length).fill(null);
     const parentNote = new Array(provisional.length).fill(null);
