@@ -2820,7 +2820,7 @@ function noteRefreshSuccess() {
   refreshFailStreak = 0;
   document.getElementById('refreshWarn').style.display = 'none';
 }
-async function autoRefreshTick() {
+async function autoRefreshTick(hint) {
   if (autoRefreshing || document.hidden) return;
   const cfg = window.TCGitHub && TCGitHub.getConfig();
   if (!cfg) return;
@@ -2831,7 +2831,9 @@ async function autoRefreshTick() {
   autoRefreshing = true;
   lastFullRefreshAt = Date.now();
   try {
-    const data = await TCGitHub.loadCompany(cfg, applyPreChecks);
+    // Issue の変化だけなら差分取得、設定ファイル類の変化（コミット）が疑われるときは全取得
+    const data = await TCGitHub.loadCompany(cfg, applyPreChecks,
+      { diff: !!(hint && hint.issues && !hint.commit) });
     noteRefreshSuccess();
     // 取得の間に編集が始まっていたら、未保存の変更を守るため今回は反映しない
     if (editMode) return;
@@ -2864,7 +2866,7 @@ window.autoRefreshTick = autoRefreshTick;
 // 見張りはタブが裏でも止めない（裏ではブラウザのタイマー間引きで間隔が伸びる）。
 // 重い全取得は「見えているとき」だけ行い、裏で検知した変更はタブに戻った時点で取り込む。
 // 変更を見つけたら間引きせず即反映する（全取得どうしの間隔は最低1秒だけあける）。120秒ごとの全取得は、見張りで拾えない変化のための安全網。
-let probePending = false;
+let probePending = null; // { issues, commit } どちらが変わったか
 let probing = false;
 async function probeTick() {
   if (probing) return;
@@ -2875,12 +2877,20 @@ async function probeTick() {
   if (connectOverlay.classList.contains('open')) return;
   probing = true;
   try {
-    if (await TCGitHub.probeChanges(cfg)) probePending = true;
+    const changed = await TCGitHub.probeChanges(cfg);
+    if (changed && (changed.issues || changed.commit)) {
+      // 既に保留中の変化と合成する（コミット変化は全取得に倒すため落とさない）
+      probePending = {
+        issues: !!(probePending && probePending.issues) || changed.issues,
+        commit: !!(probePending && probePending.commit) || changed.commit,
+      };
+    }
   } catch (e) { /* 見張りの失敗は静かに無視する（安全網の全取得に任せる） */ }
   finally { probing = false; }
   if (probePending && !document.hidden && Date.now() - lastFullRefreshAt >= 1000) {
-    probePending = false;
-    autoRefreshTick();
+    const hint = probePending;
+    probePending = null;
+    autoRefreshTick(hint);
   }
 }
 window.probeTick = probeTick;
