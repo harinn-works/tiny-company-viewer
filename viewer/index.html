@@ -2866,6 +2866,16 @@ setInterval(probeTick, 5000);
 setInterval(autoRefreshTick, 120000);
 // タブに戻った瞬間にも見張りを1回かける（裏にいる間のタイマー間引き対策）
 document.addEventListener('visibilitychange', () => { if (!document.hidden) probeTick(); });
+// 別ウィンドウで見えたままフォーカスだけ外れている場合は visibilitychange が
+// 来ないため、ウィンドウにフォーカスが戻った瞬間にも見張りをかける。
+// クリックのたびに走らないよう、直近2秒以内の再実行は間引く。
+let lastFocusProbeAt = 0;
+window.addEventListener('focus', () => {
+  const now = Date.now();
+  if (now - lastFocusProbeAt < 2000) return;
+  lastFocusProbeAt = now;
+  probeTick();
+});
 // ===== 接続パネル =====
 const connectOverlay = document.getElementById('connectOverlay');
 const connInfoEl = document.getElementById('connInfo');
