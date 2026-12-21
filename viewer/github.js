@@ -182,24 +182,27 @@
     return null;
   }
 
-  async function loadCompany(cfg) {
+  async function loadCompany(cfg, onPreChecks) {
     // 設定ファイルと Issue 一覧は互いに依存しないので並行に取得する。
     // 直列に待つと往復の回数だけ初回表示と再取得が遅くなる。
-    const [settingsF, buildingF, raw] = await Promise.all([
-      getRepoFile(cfg, 'board/settings.json'),
-      getRepoFile(cfg, 'board/building.json'),
-      ghJsonAllPages(cfg, `/repos/${cfg.repo}/issues?state=all&per_page=100`),
-    ]);
-    if (!settingsF) throw new Error('board/settings.json not found');
-    const settings = JSON.parse(settingsF.text);
+    // レイアウトは building が届き次第、Issue 一覧の取得と重ねて取る。
+    const settingsP = getRepoFile(cfg, 'board/settings.json');
+    const buildingP = getRepoFile(cfg, 'board/building.json');
+    const rawP = ghJsonAllPages(cfg, `/repos/${cfg.repo}/issues?state=all&per_page=100`);
+    const buildingF = await buildingP;
     if (!buildingF) throw new Error('board/building.json not found');
     const building = JSON.parse(buildingF.text);
-
-    const layouts = {};
-    await Promise.all((building.rooms || []).map(async room => {
-      const f = await getRepoFile(cfg, `rooms/${room.id}/layout.json`);
-      if (f) layouts[room.id] = JSON.parse(f.text);
-    }));
+    const layoutsP = (async () => {
+      const layouts = {};
+      await Promise.all((building.rooms || []).map(async room => {
+        const f = await getRepoFile(cfg, `rooms/${room.id}/layout.json`);
+        if (f) layouts[room.id] = JSON.parse(f.text);
+      }));
+      return layouts;
+    })();
+    const [settingsF, raw, layouts] = await Promise.all([settingsP, rawP, layoutsP]);
+    if (!settingsF) throw new Error('board/settings.json not found');
+    const settings = JSON.parse(settingsF.text);
 
     const list = raw.filter(i => !i.pull_request);
     const roomPrefix = (settings.labelPrefixes && settings.labelPrefixes.room) || 'room:';
@@ -283,7 +286,10 @@
         parentNote[i] = 'リンクのみ（宣言なし）';
       }
     });
-    const preChecks = await mapPool(provisional, 6, async p => {
+    // 一次確認は詳細パネルにだけ出す情報なので、描画を待たせない。
+    // 取得は裏で進め、届いたら onPreChecks（番号→一次確認の Map）で知らせる。
+    // 取得に失敗してもボードの更新自体は止めない（一次確認が欠けるだけ）。
+    const preCheckPromise = mapPool(provisional, 6, async p => {
       if (p.status !== 'waiting_review') return null;
       // 一次確認は「一次確認を含む最新のコメント」が対象（parsePreCheck）。コメントが
       // 100件を超える Issue では最新の一次確認が先頭ページに無いため、Issue 本体と
@@ -291,6 +297,13 @@
       const comments = await ghJsonAllPages(cfg, `/repos/${cfg.repo}/issues/${p.iss.number}/comments?per_page=100`);
       return parsePreCheck(comments);
     });
+    if (onPreChecks) {
+      preCheckPromise.then(arr => {
+        const map = new Map();
+        provisional.forEach((p, i) => { if (arr[i]) map.set(p.iss.number, arr[i]); });
+        if (map.size) onPreChecks(map);
+      }).catch(() => {});
+    }
 
     const issues = provisional.map((p, i) => {
       const f = fieldsList[i];
@@ -325,7 +338,7 @@
         out: f['成果物'] || null,
         ask: f['承認待ちの内容'] && !/^なし([。、（(]|$)/.test(f['承認待ちの内容']) ? f['承認待ちの内容'] : null,
         reportTo,
-        preCheck: preChecks[i],
+        preCheck: null, // 後から onPreChecks で届く
         body: p.iss.body || '',
       };
     });
